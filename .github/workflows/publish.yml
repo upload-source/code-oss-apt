@@ -1,0 +1,181 @@
+
+name: Publish Code - OSS APT
+
+on:
+  repository_dispatch:
+    types: [publish-code-oss]
+
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: GitHub Actions run ID
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: code-oss-apt-pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Generate and publish APT
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    env:
+      SOURCE_REPOSITORY: ${{ vars.SOURCE_REPOSITORY }}
+      SOURCE_RUN_ID: ${{ github.event.client_payload.source_run_id || inputs.source_run_id }}
+
+    steps:
+      # 1. Validation
+      - name: Validate configuration
+        run: |
+          test -n "$SOURCE_REPOSITORY"
+          test -n "$SOURCE_RUN_ID"
+
+      # 2. Télécharger les paquets
+      - name: Download Stable
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+        run: |
+          mkdir -p incoming/stable
+
+          gh run download "$SOURCE_RUN_ID" \
+            --repo "$SOURCE_REPOSITORY" \
+            --name deb-stable \
+            --dir incoming/stable
+
+      - name: Download Insiders
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+        run: |
+          mkdir -p incoming/insiders
+
+          gh run download "$SOURCE_RUN_ID" \
+            --repo "$SOURCE_REPOSITORY" \
+            --name deb-insiders \
+            --dir incoming/insiders
+
+      # 3. Vérifier les paquets
+      - name: Verify packages
+        run: |
+          test "$(find incoming/stable -name '*.deb' | wc -l)" -eq 1
+          test "$(find incoming/insiders -name '*.deb' | wc -l)" -eq 1
+
+      # 4. Installer reprepro
+      - name: Install reprepro
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y reprepro gnupg
+
+      # 5. Préparer GPG
+      - name: Import signing key
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+        run: |
+          set -e
+
+          mkdir -p "$RUNNER_TEMP/gnupg"
+          chmod 700 "$RUNNER_TEMP/gnupg"
+
+          echo "GNUPGHOME=$RUNNER_TEMP/gnupg" >> "$GITHUB_ENV"
+
+          printf '%s' "$APT_GPG_PRIVATE_KEY" \
+            | gpg --batch --import
+
+          FPR=$(gpg --batch --with-colons \
+            --list-secret-keys \
+            | awk -F: '$1=="fpr" {print $10; exit}')
+
+          test -n "$FPR"
+
+          echo "GPG_FINGERPRINT=$FPR" >> "$GITHUB_ENV"
+
+      # 6. Configurer le dépôt
+      - name: Configure APT repository
+        run: |
+          mkdir -p public/conf
+
+          gpg --batch --export "$GPG_FINGERPRINT" \
+            > public/code-oss-archive-keyring.gpg
+
+          cat > public/conf/distributions <<EOF
+          Origin: Code OSS Community
+          Label: Code OSS
+          Codename: stable
+          Suite: stable
+          Architectures: amd64
+          Components: main
+          Description: Code OSS Stable for Ubuntu AMD64
+          SignWith: ${GPG_FINGERPRINT}
+
+          Origin: Code OSS Community
+          Label: Code OSS Insiders
+          Codename: insiders
+          Suite: insiders
+          Architectures: amd64
+          Components: main
+          Description: Code OSS Insiders for Ubuntu AMD64
+          SignWith: ${GPG_FINGERPRINT}
+          EOF
+
+      # 7. Générer les index
+      - name: Build APT repository
+        run: |
+          set -e
+
+          STABLE=$(find incoming/stable -name '*.deb' | head -n1)
+          INSIDERS=$(find incoming/insiders -name '*.deb' | head -n1)
+
+          reprepro -b public includedeb stable "$STABLE"
+
+          reprepro -b public includedeb insiders "$INSIDERS"
+
+      # 8. Page d'accueil
+      - name: Create repository homepage
+        run: |
+          BASE="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
+
+          cat > public/index.html <<EOF
+          <!DOCTYPE html>
+          <html lang="fr">
+          <head>
+            <meta charset="UTF-8">
+            <title>Code - OSS APT Repository</title>
+          </head>
+          <body>
+            <h1>Code - OSS APT Repository</h1>
+            <p>Ubuntu 24.04 - AMD64</p>
+            <h2>Stable</h2>
+            <p>sudo apt install code-oss</p>
+            <h2>Insiders</h2>
+            <p>sudo apt install code-oss-insiders</p>
+            <p>Repository: ${BASE}</p>
+          </body>
+          </html>
+          EOF
+
+          touch public/.nojekyll
+
+      # 9. Préparer GitHub Pages
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: public
+
+      # 10. Publier
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
